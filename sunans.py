@@ -22,7 +22,7 @@ from telethon.errors import FloodWaitError
 from telethon.tl import types
 from telethon.tl.functions.channels import GetFullChannelRequest
 from telethon.tl.functions.users import GetFullUserRequest
-from telethon.tl.types import PeerChannel
+from telethon.tl.types import PeerChannel, MessageEntityBlockquote
 from telethon.sessions import StringSession
 
 # ====================== SETTINGS ======================
@@ -95,20 +95,6 @@ def is_processing(text: str) -> bool:
     return ("..." in t or "…" in t) and any(w in t for w in WEAK_WORDS)
 
 
-def answer_text(m) -> str:
-    """Bot message text WITHOUT the 'Reasoning ...' quote block (only the final answer is left)."""
-    text = m.raw_text or ""
-    quotes = [e for e in (m.entities or []) if isinstance(e, types.MessageEntityBlockquote)]
-    if quotes:
-        t = utils.add_surrogate(text)         # Telegram offsets are UTF-16
-        for e in sorted(quotes, key=lambda e: e.offset, reverse=True):
-            t = t[:e.offset] + t[e.offset + e.length:]
-        text = utils.del_surrogate(t)
-    elif re.match(r"\s*reasoning\b", text, re.I) and "\n\n" in text:
-        text = text.split("\n\n")[-1]       # fallback: reasoning written as plain text
-    return text.strip()
-
-
 def is_ad(m) -> bool:
     if m.media:                              # image / video / file / link preview = ad
         return True
@@ -117,8 +103,23 @@ def is_ad(m) -> bool:
             for b in row:
                 if getattr(b, "url", None):
                     return True
-    t = answer_text(m).lower()
+    t = (m.raw_text or "").lower()
     return any(w in t for w in AD_WORDS)
+
+
+def strip_quotes(m) -> str:
+    """Bot text WITHOUT quote blocks (the 'Reasoning...' part)."""
+    text = m.raw_text or ""
+    ents = [e for e in (m.entities or []) if isinstance(e, MessageEntityBlockquote)]
+    if not ents:
+        return text
+    u16 = text.encode("utf-16-le")            # Telegram offsets are UTF-16 units
+    out, pos = bytearray(), 0
+    for e in sorted(ents, key=lambda e: e.offset):
+        out += u16[pos * 2:e.offset * 2]
+        pos = max(pos, e.offset + e.length)
+    out += u16[pos * 2:]
+    return out.decode("utf-16-le").strip()
 
 
 def clean(text: str) -> str:
@@ -250,7 +251,7 @@ async def on_bot_message(event):
     if is_ad(m):
         print("[BOT] ad skipped")
         return
-    text = answer_text(m)
+    text = strip_quotes(m)
     if is_processing(text):
         print(f"[BOT] processing skipped: {text[:30]!r}")
         return                                # if it is edited later, MessageEdited catches it
