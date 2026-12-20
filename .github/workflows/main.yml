@@ -1,23 +1,43 @@
-name: tg-ai-answer
+name: tg-ai-answer-api
 
 on:
-  workflow_dispatch:
+  workflow_dispatch:        # start it by hand: Actions tab -> Run workflow
     inputs:
-      armed:
-        description: "Start answering? (false = listen only)"
-        default: "false"
+      model:
+        description: "Text model (for text questions)"
         type: choice
-        options: ["false", "true"]
+        default: "openai/gpt-oss-20b"
+        options:
+          - openai/gpt-oss-20b
+          - openai/gpt-oss-120b
+          - qwen/qwen3.8-27b
+          - allam-2-7b
+      vision_model:
+        description: "Photo model (for photo questions)"
+        type: choice
+        default: "qwen/qwen3.8-27b"
+        options:
+          - qwen/qwen3.8-27b
+          - openai/gpt-oss-20b
+          - openai/gpt-oss-120b
+          - allam-2-7b
+      armed:
+        description: "Answer? (off = only listen)"
+        type: boolean
+        default: true
+  # schedule:               # optional: auto-start (UTC time), remove the # to use
+  #   - cron: "0 6 * * *"   # (scheduled runs use the defaults after || below)
 
-# never run two copies with the same session (Telegram kills the session if you do)
+# never run two copies at once (same session twice = AuthKeyDuplicatedError)
 concurrency:
-  group: tg-ai-answer
-  cancel-in-progress: false
+  group: tg-ai-answer-api
+  cancel-in-progress: true
 
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 160      # stops itself after ~2h40m
+    timeout-minutes: 150    # stops after 2h30; max allowed is 360
+
     steps:
       - uses: actions/checkout@v4
 
@@ -25,15 +45,23 @@ jobs:
         with:
           python-version: "3.12"
 
-      - run: pip install telethon
+      - name: Install
+        run: pip install telethon aiohttp
 
-      - name: Run listener
+      - name: Run
         env:
           API_ID: ${{ secrets.API_ID }}
           API_HASH: ${{ secrets.API_HASH }}
-          SESSION_STRING: ${{ secrets.SESSION_STRING }}
+          SESSION: ${{ secrets.SESSION }}
+          AI_API: ${{ secrets.AI_API }}
           CHANNEL: ${{ secrets.CHANNEL }}
-          AI_BOT: ${{ secrets.AI_BOT }}
-          TARGET: ${{ secrets.TARGET }}      # leave empty to comment under the post
-          ARMED: ${{ inputs.armed || 'false' }}
-        run: python -u sunans.py
+          TARGET: ${{ secrets.TARGET }}
+          MODEL: ${{ inputs.model || 'openai/gpt-oss-20b' }}
+          VISION_MODEL: ${{ inputs.vision_model || 'qwen/qwen3.8-27b' }}
+          ARMED: ${{ inputs.armed == false && 'false' || 'true' }}
+          PYTHONUNBUFFERED: "1"              # logs show live
+          # optional tweaks (remove the # to use):
+          # MAX_TOKENS: "60"
+          # BACKUP_DELAY: "0"
+          # OTHER_ACCOUNTS: ""
+        run: python -u tg_ai_answer_api.py
