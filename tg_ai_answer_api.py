@@ -41,7 +41,7 @@ MODEL = os.environ.get("MODEL") or "openai/gpt-oss-20b"
 VISION_MODEL = os.environ.get("VISION_MODEL") or "qwen/qwen3.8-27b"
 MAX_TOKENS = int(os.environ.get("MAX_TOKENS", "60"))
 KEEPALIVE = float(os.environ.get("KEEPALIVE", "45"))
-POLL_INTERVAL = float(os.environ.get("POLL_INTERVAL", "2"))
+POLL_INTERVAL = float(os.environ.get("POLL_INTERVAL", "0.1"))
 PHOTO_THUMB = os.environ.get("PHOTO_THUMB", "-2")   # empty = full size
 ANSWER_TIMEOUT = 4
 ARMED = os.environ.get("ARMED", "false").lower() == "true"
