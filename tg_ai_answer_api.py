@@ -1,6 +1,7 @@
 """
 tg_ai_answer_fast.py - channel post -> LLM API -> DM to TARGET
-    pip install telethon aiohttp
+    pip install telethon aiohttp cryptg
+    pip install uvloop          (optional, Linux/macOS only)
 Control: type on / off / status in the terminal or in Saved Messages.
 """
 import asyncio
@@ -14,6 +15,13 @@ from telethon import TelegramClient, events, utils
 from telethon.errors import FloodWaitError
 from telethon.sessions import StringSession
 from telethon.tl.types import PeerChannel
+
+# Faster event loop if available. Must be set before the client is created.
+try:
+    import uvloop
+    asyncio.set_event_loop(uvloop.new_event_loop())
+except ImportError:
+    asyncio.set_event_loop(asyncio.new_event_loop())
 
 
 def peer(v):
@@ -31,6 +39,7 @@ CHANNEL = peer(os.environ.get("CHANNEL", "@channel_username"))
 TARGET = peer(os.environ.get("TARGET"))
 
 API_URL = os.environ.get("API_URL", "https://api.groq.com/openai/v1/chat/completions")
+MODELS_URL = API_URL.replace("/chat/completions", "/models")
 API_KEY = (os.environ.get("API_KEY") or os.environ.get("AI_API")
            or os.environ.get("GROQ_API_KEY") or "").strip()
 if not API_KEY and os.path.exists("api_key.txt"):
@@ -41,7 +50,7 @@ MODEL = os.environ.get("MODEL") or "openai/gpt-oss-20b"
 VISION_MODEL = os.environ.get("VISION_MODEL") or "qwen/qwen3.8-27b"
 MAX_TOKENS = int(os.environ.get("MAX_TOKENS", "60"))
 KEEPALIVE = float(os.environ.get("KEEPALIVE", "45"))
-POLL_INTERVAL = float(os.environ.get("POLL_INTERVAL", "0.1"))
+POLL_INTERVAL = float(os.environ.get("POLL_INTERVAL", "1.0"))  # 0 = events only
 PHOTO_THUMB = os.environ.get("PHOTO_THUMB", "-2")   # empty = full size
 ANSWER_TIMEOUT = 4
 ARMED = os.environ.get("ARMED", "false").lower() == "true"
@@ -61,7 +70,7 @@ if not TARGET:
 
 client = TelegramClient(SESSION, API_ID, API_HASH)
 S = {"channel": None, "channel_id": None, "target": None, "http": None,
-     "seen": set(), "last_id": 0, "tasks": []}
+     "seen": set(), "last_id": 0, "tasks": [], "running": set()}
 
 
 def set_armed(value):
@@ -114,14 +123,14 @@ async def ask_api(question, photo_bytes=None):
 
 
 async def keepalive():
-    body = {"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 1}
+    """Keeps the HTTPS connection open without spending model quota."""
     while True:
         await asyncio.sleep(KEEPALIVE)
         try:
-            async with S["http"].post(API_URL, json=body) as r:
+            async with S["http"].get(MODELS_URL) as r:
                 await r.read()
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"[KEEPALIVE] {e!r}")
 
 
 @client.on(events.NewMessage())
@@ -148,7 +157,7 @@ async def poller():
         try:
             msgs = await client.get_messages(S["channel"], limit=3, min_id=S["last_id"])
         except FloodWaitError as e:
-            print(f"[POLL] flood wait {e.seconds}s")
+            print(f"[POLL] flood wait {e.seconds}s - raise POLL_INTERVAL")
             await asyncio.sleep(e.seconds + 1)
             continue
         except Exception as e:
@@ -156,23 +165,31 @@ async def poller():
             continue
         for m in sorted(msgs, key=lambda x: x.id):
             if m.id not in S["seen"]:
-                asyncio.create_task(handle_post(m, "poll"))
+                task = asyncio.create_task(handle_post(m, "poll"))
+                S["running"].add(task)
+                task.add_done_callback(S["running"].discard)
 
 
 async def download_photo(msg):
-    if PHOTO_THUMB:
-        try:
-            data = await msg.download_media(file=bytes, thumb=int(PHOTO_THUMB))
-            if data:
-                return data
-        except Exception:
-            pass
-    return await msg.download_media(file=bytes)
+    try:
+        if PHOTO_THUMB:
+            try:
+                data = await msg.download_media(file=bytes, thumb=int(PHOTO_THUMB))
+                if data:
+                    return data
+            except Exception:
+                pass
+        return await msg.download_media(file=bytes)
+    except Exception as e:
+        print(f"[PHOTO] failed: {e!r}")
+        return None
 
 
 async def ask_and_answer(msg):
     t0 = time.perf_counter()
     photo = await download_photo(msg) if msg.photo else None
+    if msg.photo and not photo and not msg.raw_text:
+        return
     t1 = time.perf_counter()
     answer = await ask_api(msg.raw_text or "", photo)
     t2 = time.perf_counter()
@@ -222,8 +239,9 @@ async def main():
     ch = CHANNEL
     if isinstance(ch, int) and ch > 0:
         ch = PeerChannel(ch)
-    S["channel"] = await client.get_entity(ch)
-    S["channel_id"] = utils.get_peer_id(S["channel"])
+    S["channel"] = await client.get_input_entity(ch)
+    entity = await client.get_entity(S["channel"])
+    S["channel_id"] = utils.get_peer_id(entity)
     S["target"] = await client.get_input_entity(TARGET)
 
     S["http"] = aiohttp.ClientSession(
@@ -233,7 +251,7 @@ async def main():
     )
     test = await ask_api("Say OK")
     print(f"[API] warm-up: {test!r}")
-    print(f"[START] channel={getattr(S['channel'], 'title', CHANNEL)} "
+    print(f"[START] channel={getattr(entity, 'title', CHANNEL)} "
           f"target={TARGET} dc={client.session.dc_id}")
 
     last = await client.get_messages(S["channel"], limit=1)
@@ -241,12 +259,18 @@ async def main():
         S["last_id"] = last[0].id
     set_armed(ARMED)
 
+    # Show flood waits instead of letting Telethon sleep through them silently.
+    client.flood_sleep_threshold = 0
+
     S["tasks"].append(asyncio.create_task(console()))
     if POLL_INTERVAL > 0:
         S["tasks"].append(asyncio.create_task(poller()))
     if KEEPALIVE > 0:
         S["tasks"].append(asyncio.create_task(keepalive()))
-    await client.run_until_disconnected()
+    try:
+        await client.run_until_disconnected()
+    finally:
+        await S["http"].close()
 
 
 client.loop.run_until_complete(main())
